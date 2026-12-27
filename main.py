@@ -16,7 +16,10 @@ true number of moves and is consistent, so the first time the search
 reaches the solved board, its move count is the minimum: every answer is
 proven by the search itself.
 
-Tables live in tables.txt (base64 zlib) and are unpacked once per run.
+Tables live in tables.txt (base64 LZMA) and are unpacked once per run.
+Every correction is even, so the stored form halves each value and
+packs two per byte; that keeps the file under the 1 MiB entry cap
+while decompressing faster than the plain form did.
 Boards are packed into one integer, one nibble per cell, and the
 heuristic is updated incrementally: sliding one tile changes only that
 tile's group correction in each partition.
@@ -27,7 +30,7 @@ Otherwise read boards from standard input and write to standard output.
 
 import base64
 import gc
-import zlib
+import lzma
 import os
 import sys
 
@@ -129,19 +132,18 @@ def load_tables():
     here = os.path.dirname(os.path.abspath(__file__))
     with open(os.path.join(here, "tables.txt"), "rb") as fh:
         comp = base64.b64decode(fh.read())
-    # zlib decompresses the ~35 MB blob in ~0.11 s where LZMA took
-    # ~0.34 s; load time counts against the per-case time cap, so
-    # the faster format wins even though the file is bigger (2.1 MB
-    # of base64 against 0.8 MB). Decompress one table at a time
-    # straight into its final bytes object to keep peak RSS down.
-    decomp = zlib.decompressobj()
+    # Decompress one table at a time straight into its final bytes
+    # object to keep peak RSS down. Each table is stored halved and
+    # nibble-packed (see the module docstring), so it unpacks to
+    # TABLE_SIZE // 2 bytes.
+    decomp = lzma.LZMADecompressor()
     tables = []
     data = comp
     for pi in range(2):
         part = []
         for gi in range(3):
-            part.append(decomp.decompress(data, TABLE_SIZE))
-            data = decomp.unconsumed_tail
+            part.append(decomp.decompress(data, TABLE_SIZE // 2))
+            data = b""
         tables.append(part)
     return tables
 
@@ -178,7 +180,7 @@ def rank_delta(table, idx):
     r += (p3 - (p0 < p3) - (p1 < p3) - (p2 < p3)) * 132
     r += (p4 - (p0 < p4) - (p1 < p4) - (p2 < p4) - (p3 < p4)) * 11
     r += b - (p0 < b) - (p1 < b) - (p2 < b) - (p3 < b) - (p4 < b)
-    return table[r]
+    return ((table[r >> 1] >> (4 - 4 * (r & 1))) & 15) * 2
 
 
 class Solver:
@@ -303,7 +305,7 @@ class Solver:
                           - (p3 < p4)) * 11
                     r += b_ - (p0 < b_) - (p1 < b_) - (p2 < b_) \
                         - (p3 < b_) - (p4 < b_)
-                    d_new = ta[ga][r]
+                    d_new = ((ta[ga][r >> 1] >> (4 - 4 * (r & 1))) & 15) * 2
                     if len(cache) < cap:
                         cache[new] = d_new
                 diff0 = d_new - ((dpack >> dsha) & 31)
@@ -325,7 +327,7 @@ class Solver:
                           - (p3 < p4)) * 11
                     r += b_ - (p0 < b_) - (p1 < b_) - (p2 < b_) \
                         - (p3 < b_) - (p4 < b_)
-                    d_new = tb[gb][r]
+                    d_new = ((tb[gb][r >> 1] >> (4 - 4 * (r & 1))) & 15) * 2
                     if len(cache) < cap:
                         cache[new] = d_new
                 diff1 = d_new - ((dpack >> dshb) & 31)
