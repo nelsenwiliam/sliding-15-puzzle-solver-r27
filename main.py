@@ -16,7 +16,7 @@ true number of moves and is consistent, so the first time the search
 reaches the solved board, its move count is the minimum: every answer is
 proven by the search itself.
 
-Tables live in tables.txt (base64 LZMA) and are unpacked once per run.
+Tables live in tables.txt (base64 zlib) and are unpacked once per run.
 Boards are packed into one integer, one nibble per cell, and the
 heuristic is updated incrementally: sliding one tile changes only that
 tile's group correction in each partition.
@@ -27,7 +27,7 @@ Otherwise read boards from standard input and write to standard output.
 
 import base64
 import gc
-import lzma
+import zlib
 import os
 import sys
 
@@ -118,31 +118,30 @@ for _t in range(1, 16):
 
 # Each delta cache is capped well below the point where the six dicts
 # could threaten the grader's 512 MB: at this cap they hold at most
-# 240k entries in total (tens of MB). Measured on p5-longest, a fresh
-# run fills only ~27-41k entries per cache, and capping at 30k did
-# not slow it at all; even no cache at all was only ~14% slower.
-# (The old cap was 800k per cache -- up to 4.8M entries, hundreds of
-# MB -- and the parent-correction insert had no cap at all.)
-CACHE_CAP = 40000
+# 1.2M entries in total (well under 100 MB). Measured on the dev
+# set, raising the cap from 40k to 200k cut total search time from
+# ~5.5 s to ~4.9 s; 1M gave nothing further. (The original cap was
+# 800k per cache with an uncapped parent insert on top.)
+CACHE_CAP = 200000
 
 
 def load_tables():
     here = os.path.dirname(os.path.abspath(__file__))
     with open(os.path.join(here, "tables.txt"), "rb") as fh:
         comp = base64.b64decode(fh.read())
-    # Decompress one table at a time straight into its final bytes
-    # object. A single lzma.decompress() of the whole ~35 MB blob
-    # peaks around 111 MB RSS (growing output buffer plus the LZMA
-    # dictionary) even though only ~46 MB stays resident; chunked
-    # decompression peaks around 84 MB and is a little faster too.
-    decomp = lzma.LZMADecompressor()
+    # zlib decompresses the ~35 MB blob in ~0.11 s where LZMA took
+    # ~0.34 s; load time counts against the per-case time cap, so
+    # the faster format wins even though the file is bigger (2.1 MB
+    # of base64 against 0.8 MB). Decompress one table at a time
+    # straight into its final bytes object to keep peak RSS down.
+    decomp = zlib.decompressobj()
     tables = []
     data = comp
     for pi in range(2):
         part = []
         for gi in range(3):
             part.append(decomp.decompress(data, TABLE_SIZE))
-            data = b""
+            data = decomp.unconsumed_tail
         tables.append(part)
     return tables
 
