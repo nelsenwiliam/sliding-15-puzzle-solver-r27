@@ -26,6 +26,7 @@ Otherwise read boards from standard input and write to standard output.
 """
 
 import base64
+import gc
 import lzma
 import os
 import sys
@@ -57,29 +58,107 @@ for _t in range(1, 16):
         MANH[_t * 16 + _p] = abs((_t - 1) // 4 - _p // 4) + abs((_t - 1) % 4 - _p % 4)
 GOAL = sum((c + 1) << (4 * c) for c in range(15))
 
-# tile -> (group in partition 0, index shift, group in partition 1, shift)
+# Per-node heuristic state is packed into one integer ("dpack"):
+# bits 0-5 and 6-11 hold the two partitions' correction sums, and
+# bits 12+5*i .. 16+5*i hold group i's own correction (each <= 10).
+# When a tile slides, its group's correction changes by diff, so the
+# child's dpack is dpack + diff * multiplier, where the multiplier has
+# a 1 at the partition-sum field and a 1 at the group's own field.
+# Neither field can underflow (the sum is at least the old correction),
+# so the packed addition never borrows into a neighbouring field.
+#
+# tile -> (group in partition 0, index shift, group in partition 1,
+#          index shift, dpack multiplier 0, dpack multiplier 1,
+#          dpack shift of its group-0 correction, likewise group-1)
 TILE_INFO = [None] * 16
 for _t in range(1, 16):
     _info = []
-    for _part in PARTITIONS:
+    for _pi, _part in enumerate(PARTITIONS):
         for _gi, _group in enumerate(_part):
             if _t in _group:
-                _info.append((_gi, 4 * (_group.index(_t) + 1)))
-    TILE_INFO[_t] = (_info[0][0], _info[0][1], _info[1][0], _info[1][1])
+                _dshift = 12 + 5 * (_pi * 3 + _gi)
+                # Index shift is within the tile-only pack (see solve):
+                # a group's five tile positions, one nibble each, with
+                # no blank nibble -- the blank is known separately, so
+                # sliding a tile leaves the other four groups' packs
+                # untouched instead of rewriting a blank nibble in all
+                # six packs for every child.
+                _info.append((_gi, 4 * _group.index(_t),
+                              (1 << (6 * _pi)) + (1 << _dshift), _dshift))
+    TILE_INFO[_t] = (_info[0][0], _info[0][1], _info[1][0], _info[1][1],
+                     _info[0][2], _info[1][2], _info[0][3], _info[1][3])
+
+# Everything the inner loop needs for sliding `tile` from cell nb into
+# the blank at cell blank, precomputed per (tile, blank, nb) and
+# indexed by tile << 8 | blank << 4 | nb:
+#   (group0, pack mask0, blank << shift0, group1, pack mask1,
+#    blank << shift1, dpack multiplier0, dpack multiplier1,
+#    dpack shift0, dpack shift1, Manhattan-distance change,
+#    ipack delta0, ipack delta1, ipack group shift0, group shift1)
+# Only adjacent (blank, nb) pairs are ever looked up.
+#
+# A node's six group packs ride in one integer ("ipack"), group i at
+# bits 20*i .. 20*i+19. Sliding a tile changes one nibble in each of
+# its two groups (the tile's position nb becomes blank), so the
+# child's ipack is ipack + delta0 + delta1 with the deltas above.
+# That shrinks a node from an 11-tuple to a 6-tuple.
+TILE_MOVE = [None] * 4096
+for _t in range(1, 16):
+    _ga, _sha, _gb, _shb, _ma, _mb, _dsha, _dshb = TILE_INFO[_t]
+    for _blank in range(16):
+        for _nb, _sh_nb in NEIGH[_blank]:
+            TILE_MOVE[(_t << 8) | (_blank << 4) | _nb] = (
+                _ga, ~(15 << _sha), _blank << _sha,
+                _gb, ~(15 << _shb), _blank << _shb,
+                _ma, _mb, _dsha, _dshb,
+                MANH[_t * 16 + _blank] - MANH[_t * 16 + _nb],
+                (_blank - _nb) << (20 * _ga + _sha),
+                (_blank - _nb) << (20 * (3 + _gb) + _shb),
+                20 * _ga, 20 * (3 + _gb))
+
+# Each delta cache is capped well below the point where the six dicts
+# could threaten the grader's 512 MB: at this cap they hold at most
+# 240k entries in total (tens of MB). Measured on p5-longest, a fresh
+# run fills only ~27-41k entries per cache, and capping at 30k did
+# not slow it at all; even no cache at all was only ~14% slower.
+# (The old cap was 800k per cache -- up to 4.8M entries, hundreds of
+# MB -- and the parent-correction insert had no cap at all.)
+CACHE_CAP = 40000
 
 
 def load_tables():
     here = os.path.dirname(os.path.abspath(__file__))
     with open(os.path.join(here, "tables.txt"), "rb") as fh:
-        blob = lzma.decompress(base64.b64decode(fh.read()))
+        comp = base64.b64decode(fh.read())
+    # Decompress one table at a time straight into its final bytes
+    # object. A single lzma.decompress() of the whole ~35 MB blob
+    # peaks around 111 MB RSS (growing output buffer plus the LZMA
+    # dictionary) even though only ~46 MB stays resident; chunked
+    # decompression peaks around 84 MB and is a little faster too.
+    decomp = lzma.LZMADecompressor()
     tables = []
+    data = comp
     for pi in range(2):
         part = []
         for gi in range(3):
-            start = (pi * 3 + gi) * TABLE_SIZE
-            part.append(blob[start:start + TABLE_SIZE])
+            part.append(decomp.decompress(data, TABLE_SIZE))
+            data = b""
         tables.append(part)
     return tables
+
+
+# First three terms of the rank formula below, precomputed for every
+# (p0, p1, p2) triple and indexed by (idx >> 4) & 4095. This is the
+# hottest arithmetic in the solver (once per cache miss); the table
+# measured ~10% faster than computing those terms inline.
+RANK_HEAD = [0] * 4096
+for _p0 in range(16):
+    for _p1 in range(16):
+        for _p2 in range(16):
+            RANK_HEAD[_p0 | (_p1 << 4) | (_p2 << 8)] = (
+                _p0 * 360360
+                + (_p1 - (_p0 < _p1)) * 24024
+                + (_p2 - (_p0 < _p2) - (_p1 < _p2)) * 1716)
 
 
 def rank_delta(table, idx):
@@ -88,6 +167,7 @@ def rank_delta(table, idx):
     idx packs the blank and the five tile positions, one nibble each
     (blank lowest). The table is indexed by the rank of the arrangement
     (tile positions first, blank last) among all P(16, 6) arrangements.
+    The search loop inlines this same computation on cache misses.
     """
     b = idx & 15
     p0 = (idx >> 4) & 15
@@ -95,9 +175,7 @@ def rank_delta(table, idx):
     p2 = (idx >> 12) & 15
     p3 = (idx >> 16) & 15
     p4 = (idx >> 20) & 15
-    r = p0 * 360360
-    r += (p1 - (p0 < p1)) * 24024
-    r += (p2 - (p0 < p2) - (p1 < p2)) * 1716
+    r = RANK_HEAD[(idx >> 4) & 4095]
     r += (p3 - (p0 < p3) - (p1 < p3) - (p2 < p3)) * 132
     r += (p4 - (p0 < p4) - (p1 < p4) - (p2 < p4) - (p3 < p4)) * 11
     r += b - (p0 < b) - (p1 < b) - (p2 < b) - (p3 < b) - (p4 < b)
@@ -114,7 +192,7 @@ class Solver:
         d = cache.get(idx)
         if d is None:
             d = rank_delta(self.tables[pi][gi], idx)
-            if len(cache) < 800000:
+            if len(cache) < CACHE_CAP:
                 cache[idx] = d
         return d
 
@@ -126,100 +204,145 @@ class Solver:
             pos[t] = cell
         blank = pos[0]
         manh = sum(MANH[t * 16 + pos[t]] for t in range(1, 16))
-        idx = []
         ds = []
+        dpack = 0
+        ipack = 0
         for pi, part in enumerate(PARTITIONS):
             d = 0
             for gi, group in enumerate(part):
-                v = blank
+                # Tile-only pack: five positions, one nibble each.
+                # The cache/table key adds the blank as low nibble.
+                v = 0
                 for slot, t in enumerate(group):
-                    v |= pos[t] << (4 * (slot + 1))
-                idx.append(v)
-                d += self.delta(pi, gi, v)
+                    v |= pos[t] << (4 * slot)
+                ipack |= v << (20 * (pi * 3 + gi))
+                dv = self.delta(pi, gi, (v << 4) | blank)
+                dpack |= dv << (12 + 5 * (pi * 3 + gi))
+                d += dv
             ds.append(d)
         if board == GOAL:
             return 0
+        dpack |= ds[0] | (ds[1] << 6)
         ta, tb = self.tables
         ca, cb = self.caches
+        # Local bindings for everything the inner loop touches: this
+        # loop runs hundreds of thousands of times per hard board.
+        neigh = NEIGH
+        tile_move = TILE_MOVE
+        shift = SHIFT
+        head = RANK_HEAD
+        cap = CACHE_CAP
         h0 = manh + (ds[0] if ds[0] > ds[1] else ds[1])
-        buckets = {h0 * 256: [(board, blank, manh, idx[0], idx[1], idx[2],
-                                idx[3], idx[4], idx[5], ds[0], ds[1], 0)]}
-        cur = h0 * 256
+        # The node's second field packs blank | previous_blank << 4
+        # (previous_blank 16 at the root): sliding straight back to
+        # the previous blank only revisits the parent at g + 1, so
+        # that neighbour is skipped without a board/dict check.
+        #
+        # Buckets are a plain list indexed by key - base, where
+        # key = f * 256 - g (deeper boards first within an f) and
+        # base = h0 * 256 - 256. Consistent h means no child has
+        # f < h0, and g <= f <= 80ish, so key - base is never
+        # negative; the list grows on demand at the high end.
+        base = h0 * 256 - 256
+        buckets = [None] * 1024
+        buckets[256] = [(board, blank | 256, manh, ipack, dpack, 0)]
+        cur = 256
         best = {board: 0}
-        while buckets:
-            bucket = buckets.get(cur)
+        best_get = best.get
+        while cur < len(buckets):
+            bucket = buckets[cur]
             if not bucket:
-                if bucket is not None:
-                    del buckets[cur]
                 cur += 1
                 continue
-            board, blank, manh, i0, i1, i2, i3, i4, i5, ds0, ds1, g = bucket.pop()
-            if best.get(board) != g:
+            board, blankp, manh, ipack, dpack, g = bucket.pop()
+            if best_get(board) != g:
                 continue
             if board == GOAL:
                 return g
             ng = g + 1
-            sh_blank = SHIFT[blank]
-            for nb, sh_nb in NEIGH[blank]:
+            blank = blankp & 15
+            prev_blank = blankp >> 4
+            ds0 = dpack & 63
+            ds1 = (dpack >> 6) & 63
+            sh_blank = shift[blank]
+            for nb, sh_nb in neigh[blank]:
+                if nb == prev_blank:
+                    continue
                 tile = (board >> sh_nb) & 15
                 nboard = board + (tile << sh_blank) - (tile << sh_nb)
-                if best.get(nboard, 99) <= ng:
+                if best_get(nboard, 99) <= ng:
                     continue
-                ga, sha, gb, shb = TILE_INFO[tile]
-                j0 = (i0 & ~15) | nb
-                j1 = (i1 & ~15) | nb
-                j2 = (i2 & ~15) | nb
-                j3 = (i3 & ~15) | nb
-                j4 = (i4 & ~15) | nb
-                j5 = (i5 & ~15) | nb
-                if ga == 0:
-                    old, j0 = i0, (j0 & ~(15 << sha)) | (blank << sha)
-                    new = j0
-                elif ga == 1:
-                    old, j1 = i1, (j1 & ~(15 << sha)) | (blank << sha)
-                    new = j1
-                else:
-                    old, j2 = i2, (j2 & ~(15 << sha)) | (blank << sha)
-                    new = j2
+                if nboard == GOAL:
+                    # The parent was popped in f order and this child
+                    # has f == ng, so no frontier node can lead to the
+                    # goal in fewer than ng moves (consistent h).
+                    return ng
+                (ga, maska, blanka, gb, maskb, blankb, ma, mb,
+                 dsha, dshb, mdelta, idelta0, idelta1,
+                 gsha, gshb) = tile_move[(tile << 8) | (blank << 4) | nb]
+                # Only the slid tile's two groups change their pack;
+                # extract those two packs from ipack for the cache key.
+                j = ((ipack >> gsha) & 1048575 & maska) | blanka
+                new = (j << 4) | nb
+                # The parent's own group correction rides in dpack, so
+                # only the child's correction needs a cache lookup.
+                # (The old code also looked up -- and inserted, with
+                # no cap at all -- the parent's correction per child.)
                 cache = ca[ga]
-                d_old = cache.get(old)
-                if d_old is None:
-                    d_old = rank_delta(ta[ga], old)
-                    cache[old] = d_old
                 d_new = cache.get(new)
                 if d_new is None:
-                    d_new = rank_delta(ta[ga], new)
-                    if len(cache) < 800000:
+                    # rank_delta inlined (see its docstring).
+                    b_ = new & 15
+                    p0 = (new >> 4) & 15
+                    p1 = (new >> 8) & 15
+                    p2 = (new >> 12) & 15
+                    p3 = (new >> 16) & 15
+                    p4 = (new >> 20) & 15
+                    r = head[(new >> 4) & 4095]
+                    r += (p3 - (p0 < p3) - (p1 < p3) - (p2 < p3)) * 132
+                    r += (p4 - (p0 < p4) - (p1 < p4) - (p2 < p4)
+                          - (p3 < p4)) * 11
+                    r += b_ - (p0 < b_) - (p1 < b_) - (p2 < b_) \
+                        - (p3 < b_) - (p4 < b_)
+                    d_new = ta[ga][r]
+                    if len(cache) < cap:
                         cache[new] = d_new
-                nds0 = ds0 - d_old + d_new
-                if gb == 0:
-                    old, j3 = i3, (j3 & ~(15 << shb)) | (blank << shb)
-                    new = j3
-                elif gb == 1:
-                    old, j4 = i4, (j4 & ~(15 << shb)) | (blank << shb)
-                    new = j4
-                else:
-                    old, j5 = i5, (j5 & ~(15 << shb)) | (blank << shb)
-                    new = j5
+                diff0 = d_new - ((dpack >> dsha) & 31)
+                nds0 = ds0 + diff0
+                j = ((ipack >> gshb) & 1048575 & maskb) | blankb
+                new = (j << 4) | nb
                 cache = cb[gb]
-                d_old = cache.get(old)
-                if d_old is None:
-                    d_old = rank_delta(tb[gb], old)
-                    cache[old] = d_old
                 d_new = cache.get(new)
                 if d_new is None:
-                    d_new = rank_delta(tb[gb], new)
-                    if len(cache) < 800000:
+                    b_ = new & 15
+                    p0 = (new >> 4) & 15
+                    p1 = (new >> 8) & 15
+                    p2 = (new >> 12) & 15
+                    p3 = (new >> 16) & 15
+                    p4 = (new >> 20) & 15
+                    r = head[(new >> 4) & 4095]
+                    r += (p3 - (p0 < p3) - (p1 < p3) - (p2 < p3)) * 132
+                    r += (p4 - (p0 < p4) - (p1 < p4) - (p2 < p4)
+                          - (p3 < p4)) * 11
+                    r += b_ - (p0 < b_) - (p1 < b_) - (p2 < b_) \
+                        - (p3 < b_) - (p4 < b_)
+                    d_new = tb[gb][r]
+                    if len(cache) < cap:
                         cache[new] = d_new
-                nds1 = ds1 - d_old + d_new
-                nmanh = manh + MANH[tile * 16 + blank] - MANH[tile * 16 + nb]
+                diff1 = d_new - ((dpack >> dshb) & 31)
+                nds1 = ds1 + diff1
+                nmanh = manh + mdelta
                 best[nboard] = ng
                 nf = ng + nmanh + (nds0 if nds0 > nds1 else nds1)
-                key = nf * 256 - ng
+                key = nf * 256 - ng - base
                 if key < cur:
                     cur = key
-                node = (nboard, nb, nmanh, j0, j1, j2, j3, j4, j5, nds0, nds1, ng)
-                bkt = buckets.get(key)
+                elif key >= len(buckets):
+                    buckets.extend([None] * (key - len(buckets) + 1024))
+                node = (nboard, nb | (blank << 4), nmanh,
+                        ipack + idelta0 + idelta1,
+                        dpack + diff0 * ma + diff1 * mb, ng)
+                bkt = buckets[key]
                 if bkt is None:
                     buckets[key] = [node]
                 else:
@@ -236,6 +359,10 @@ def solve_text(text, solver):
 
 
 def main():
+    # The search allocates millions of tuples/dicts/lists but creates
+    # no reference cycles, so refcounting alone reclaims everything
+    # and cyclic GC only adds pauses (measured ~1-2% on p5-longest).
+    gc.disable()
     solver = Solver(load_tables())
     names = []
     try:
